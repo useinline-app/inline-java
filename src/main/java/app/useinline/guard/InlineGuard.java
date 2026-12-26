@@ -1,0 +1,460 @@
+package app.useinline.guard;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URI;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Deque;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.UnaryOperator;
+import java.util.regex.Pattern;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+/**
+ * Sends visitors without a pass to your waiting room, and lets the ones who have waited through.
+ * A pass is checked right here with your room's secret, so visitors who were let in cost no extra call.
+ *
+ * <pre>{@code
+ * InlineGuard guard = InlineGuard.forRoom("YOUR_ID")
+ *     .secret(System.getenv("INLINE_SECRET"))
+ *     .match("/checkout/*")
+ *     .build();
+ * }</pre>
+ *
+ * <p>With Spring Boot, Tomcat, Jetty or another servlet server, give it to an {@link InlineFilter}. Anywhere else, call
+ * {@link #check check} before you answer a request. Make one guard and keep it: it remembers the room's state for a few
+ * seconds, and any number of threads can use it.
+ *
+ * <p>Keep the secret on your server. More: <a href="https://useinline.app/docs/snippets">useinline.app/docs/snippets</a>
+ */
+public final class InlineGuard {
+    private static final System.Logger LOG = System.getLogger("app.useinline.guard");
+    /** How long the room's state is reused, and how long others may still use it while one request asks again. */
+    private static final long FRESH = Duration.ofSeconds(5).toNanos();
+    private static final long STALE = Duration.ofSeconds(15).toNanos();
+    /** Milliseconds to wait for it. */
+    private static final int PATIENCE = 1500;
+
+    private final String room;
+    private final SecretKeySpec secret;
+    private final List<Pattern> match;
+    private final List<Pattern> except;
+    private final boolean holdWhenDown;
+    private final String origin;
+    private final String queue;
+    private final String cookie;
+    private final ReentrantLock asking = new ReentrantLock();
+    private volatile Known known;
+
+    private InlineGuard(Builder b) {
+        if (b.room == null || !b.room.matches("[a-z0-9]{12}")) throw new IllegalArgumentException("Inline: room is missing or wrong");
+        if (b.secret == null || b.secret.isEmpty()) throw new IllegalArgumentException("Inline: secret is missing");
+        room = b.room;
+        secret = new SecretKeySpec(b.secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
+        match = patterns(b.match);
+        except = patterns(b.except);
+        holdWhenDown = b.holdWhenDown;
+        origin = b.origin == null ? null : withoutSlash(b.origin);
+        queue = withoutSlash(b.queue);
+        cookie = "inl_" + room;
+    }
+
+    /**
+     * Starts a guard for one waiting room.
+     *
+     * @param id the waiting room's ID, from its Developers tab
+     * @return a builder, which also needs the room's {@link Builder#secret secret}
+     */
+    public static Builder forRoom(String id) {
+        return new Builder(id);
+    }
+
+    /**
+     * Whether a path is one of those to protect.
+     *
+     * @param path the path as the visitor sent it, not decoded
+     * @return true if visitors need a pass for it
+     */
+    public boolean protects(String path) {
+        Set<String> spellings = spellings(path);
+        return spellings.stream().anyMatch(p -> covers(match, p)) && !spellings.stream().allMatch(p -> covers(except, p));
+    }
+
+    /**
+     * What to send instead of the page, or nothing to go on. It asks Inline for the room's state at most every few seconds,
+     * and can then take up to three seconds, so don't call it on an event loop.
+     *
+     * @param path the path as the visitor sent it, not decoded, such as {@code /checkout/pay}
+     * @param query what comes after the question mark, not decoded, or null
+     * @param header looks up a request header by its name, and gives null when it isn't there
+     * @return the answer to send, or empty to show the page
+     */
+    public Optional<Answer> check(String path, String query, UnaryOperator<String> header) {
+        if (path == null || path.isEmpty()) path = "/";
+        if (!protects(path)) return Optional.empty();
+        double now = System.currentTimeMillis() / 1000.0;
+        // An app sends its pass in a header, or 'none' when it doesn't have one yet.
+        String app = header.apply("X-Inline-Pass");
+        boolean held = read(app, now) != null || read(cookie(header.apply("Cookie")), now) != null;
+
+        String handed = null;
+        List<String> kept = new ArrayList<>();
+        for (String field : query == null || query.isEmpty() ? new String[0] : query.split("&", -1)) {
+            if (!field.startsWith("inline_pass=")) kept.add(field);
+            else if (handed == null) handed = field.substring("inline_pass=".length());
+        }
+        // Two slashes at the start would be the name of another site.
+        String address = path.replaceFirst("^[/\\\\]{2,}", "/") + (kept.isEmpty() ? "" : "?" + String.join("&", kept));
+        if (handed != null) {
+            // Back from the waiting room. The pass moves to a cookie, and out of the address so it isn't shared by accident.
+            String token = decodeField(handed);
+            Map<String, Object> pass = read(token, now);
+            boolean fresh = pass != null && number(pass, "h") > now;
+            if (fresh || held) {
+                Map<String, String> headers = headers("Location", address);
+                if (fresh) headers.put("Set-Cookie", cookie + "=" + token + "; Path=/; Max-Age=" + (long) (number(pass, "exp") - now) + "; HttpOnly; Secure; SameSite=Lax");
+                return Optional.of(new Answer(303, headers, ""));
+            }
+        }
+        if (held || !mustWait()) return Optional.empty();
+
+        String site = origin != null ? origin : "https://" + Objects.requireNonNullElse(header.apply("Host"), "");
+        String line = queue + "/r/" + room + "?return=" + URLEncoder.encode(site + address, StandardCharsets.UTF_8).replace("+", "%20");
+        String mode = header.apply("Sec-Fetch-Mode");
+        // A script or an app can't show the waiting room, so it is told where it is.
+        if (app != null || (mode != null && !mode.isEmpty() && !mode.equals("navigate")) || wantsData(header.apply("Accept"))) {
+            // The address is url-encoded, so nothing in it can end the text early.
+            String body = "{\"error\":{\"code\":\"queue\",\"message\":\"Wait in line first\",\"url\":\"" + line + "\"}}";
+            return Optional.of(new Answer(429, headers("Content-Type", "application/json"), body));
+        }
+        return Optional.of(new Answer(303, headers("Location", line), ""));
+    }
+
+    private static Map<String, String> headers(String name, String value) {
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put(name, value);
+        headers.put("Cache-Control", "no-store");
+        return headers;
+    }
+
+    /** The pass if it is genuine, for this room and not over, otherwise null. */
+    private Map<String, Object> read(String token, double now) {
+        if (token == null || token.length() >= 1000) return null;
+        String[] parts = token.split("\\.", -1);
+        if (parts.length != 2) return null;
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(secret);
+            Base64.Decoder base64 = Base64.getUrlDecoder();
+            if (!MessageDigest.isEqual(mac.doFinal(parts[0].getBytes(StandardCharsets.UTF_8)), base64.decode(parts[1]))) return null;
+            Map<String, Object> pass = Json.object(new String(base64.decode(parts[0]), StandardCharsets.UTF_8));
+            return "admitted".equals(pass.get("s")) && room.equals(pass.get("i")) && number(pass, "exp") > now ? pass : null;
+        } catch (IllegalArgumentException e) {
+            return null;
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("Inline: this Java can't check signatures", e);
+        }
+    }
+
+    private static double number(Map<String, Object> pass, String name) {
+        Object value = pass.get(name);
+        return value instanceof Double ? (Double) value : 0;
+    }
+
+    /** Whether the room makes people wait now. Turned off or unreachable, it doesn't have to. */
+    private boolean mustWait() {
+        Known last = known;
+        if (last != null && last.age() < FRESH) return last.wait;
+        // One request asks. In a rush the others go on with the last answer, unless it is too old.
+        if (last != null && last.age() < STALE) {
+            if (!asking.tryLock()) return last.wait;
+        } else {
+            asking.lock();
+        }
+        try {
+            last = known;
+            if (last != null && last.age() < FRESH) return last.wait;
+            boolean wait = ask();
+            known = new Known(wait);
+            return wait;
+        } finally {
+            asking.unlock();
+        }
+    }
+
+    private boolean ask() {
+        try {
+            HttpURLConnection connection = (HttpURLConnection) URI.create(queue + "/r/" + room + "/status").toURL().openConnection();
+            connection.setConnectTimeout(PATIENCE);
+            connection.setReadTimeout(PATIENCE);
+            connection.setUseCaches(false);
+            connection.setRequestProperty("User-Agent", "inline-guard-java");
+            try (InputStream in = connection.getInputStream()) {
+                Object status = Json.object(new String(in.readAllBytes(), StandardCharsets.UTF_8)).get("status");
+                if (!(status instanceof String)) throw new IOException("no status in the answer");
+                return !status.equals("draft") && !status.equals("ended");
+            }
+        } catch (IOException | RuntimeException e) { // whatever goes wrong here must not take the site down
+            LOG.log(System.Logger.Level.ERROR, "Inline: can't reach the waiting room " + room + ": " + e);
+            return holdWhenDown;
+        }
+    }
+
+    /** Asks for data and not for a page, the way apps do. Browsers always ask for text/html when they open a page. */
+    private static boolean wantsData(String accept) {
+        if (accept == null) return false;
+        accept = accept.toLowerCase(Locale.ROOT);
+        return JSON.matcher(accept).find() && !accept.contains("text/html");
+    }
+
+    private static final Pattern JSON = Pattern.compile("\\bjson\\b");
+
+    private String cookie(String header) {
+        if (header == null) return null;
+        for (String c : header.split(";")) {
+            c = c.trim();
+            if (c.startsWith(cookie + "=")) return c.substring(cookie.length() + 1);
+        }
+        return null;
+    }
+
+    /**
+     * One spelling for every way to write a path, so /Checkout, //checkout and /%63heckout are protected too. Servers
+     * disagree about a hidden /../, so there is a second one with it worked out. Java servers also ignore what follows a
+     * semicolon, as in /checkout;a=b/pay, so both are there without it too.
+     */
+    private static Set<String> spellings(String path) {
+        String plain = plain(path);
+        String bare = plain(path.replaceAll(";[^/]*", ""));
+        return Set.copyOf(List.of(plain, worked(plain), bare, worked(bare)));
+    }
+
+    private static String plain(String path) {
+        return SLASHES.matcher(decode(path)).replaceAll("/").toLowerCase(Locale.ROOT);
+    }
+
+    private static final Pattern SLASHES = Pattern.compile("[/\\\\]+");
+
+    private static String worked(String plain) {
+        Deque<String> parts = new ArrayDeque<>();
+        String[] all = plain.split("/", -1);
+        for (int k = 1; k < all.length; k++) {
+            if (all[k].equals("..")) parts.pollLast();
+            else if (!all[k].equals(".")) parts.addLast(all[k]);
+        }
+        return "/" + String.join("/", parts);
+    }
+
+    /** Unlike URLDecoder, it leaves a plus as it is, and doesn't stop at a percent sign that stands alone. */
+    private static String decode(String text) {
+        if (text.indexOf('%') < 0) return text;
+        byte[] in = text.getBytes(StandardCharsets.UTF_8);
+        byte[] out = new byte[in.length];
+        int length = 0;
+        for (int k = 0; k < in.length; k++) {
+            int high = in[k] == '%' && k + 2 < in.length ? hex(in[k + 1]) : -1;
+            int low = high < 0 ? -1 : hex(in[k + 2]);
+            if (low < 0) {
+                out[length++] = in[k];
+            } else {
+                out[length++] = (byte) (high * 16 + low);
+                k += 2;
+            }
+        }
+        return new String(out, 0, length, StandardCharsets.UTF_8);
+    }
+
+    private static int hex(byte digit) {
+        return digit < 0 ? -1 : Character.digit((char) digit, 16);
+    }
+
+    private static String decodeField(String text) {
+        try {
+            return URLDecoder.decode(text, StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            return "";
+        }
+    }
+
+    private static boolean covers(List<Pattern> patterns, String path) {
+        return patterns.stream().anyMatch(p -> p.matcher(path).matches());
+    }
+
+    /** '/checkout/*' covers /checkout, /checkout/ and everything below. '/checkout' covers the first two. */
+    private static List<Pattern> patterns(List<String> texts) {
+        List<Pattern> patterns = new ArrayList<>();
+        for (String text : texts) {
+            boolean below = text.endsWith("/*");
+            StringBuilder body = new StringBuilder();
+            for (String part : withoutSlash(plain(below ? text.substring(0, text.length() - 2) : text)).split("\\*", -1)) {
+                body.append(body.length() == 0 ? "" : ".*").append(Pattern.quote(part));
+            }
+            patterns.add(Pattern.compile(body + (below ? "(/.*)?" : "/?"), Pattern.DOTALL));
+        }
+        return patterns;
+    }
+
+    private static String withoutSlash(String text) {
+        return text.replaceFirst("/+$", "");
+    }
+
+    private static final class Known {
+        final boolean wait;
+        private final long at = System.nanoTime();
+
+        Known(boolean wait) {
+            this.wait = wait;
+        }
+
+        long age() {
+            return System.nanoTime() - at;
+        }
+    }
+
+    /** What to send to a visitor who can't see the page yet. */
+    public static final class Answer {
+        private final int status;
+        private final Map<String, String> headers;
+        private final String body;
+
+        Answer(int status, Map<String, String> headers, String body) {
+            this.status = status;
+            this.headers = Map.copyOf(headers);
+            this.body = body;
+        }
+
+        /**
+         * The status code.
+         *
+         * @return 303 for a browser that has to go somewhere, 429 for a script or an app that has to wait
+         */
+        public int status() {
+            return status;
+        }
+
+        /**
+         * The headers to send. There can be a Set-Cookie among them: add it to your own cookies instead of replacing them.
+         *
+         * @return the values by the name of their header
+         */
+        public Map<String, String> headers() {
+            return headers;
+        }
+
+        /**
+         * What to send as text.
+         *
+         * @return JSON with status 429, otherwise nothing
+         */
+        public String body() {
+            return body;
+        }
+    }
+
+    /** Puts a guard together. Only the room and its secret are needed. */
+    public static final class Builder {
+        private final String room;
+        private String secret;
+        private List<String> match = List.of("/*");
+        private List<String> except = List.of();
+        private boolean holdWhenDown;
+        private String origin;
+        private String queue = "https://queue.useinline.app";
+
+        private Builder(String room) {
+            this.room = room;
+        }
+
+        /**
+         * Your waiting room's secret, from its Developers tab. Anyone who has it can skip the line, so keep it on your server.
+         *
+         * @param secret the secret, such as from an environment variable
+         * @return this builder
+         */
+        public Builder secret(String secret) {
+            this.secret = secret;
+            return this;
+        }
+
+        /**
+         * The paths to protect. Everything, if left out.
+         *
+         * @param paths such as {@code /tickets} for one page, or {@code /checkout/*} for a page and everything below it
+         * @return this builder
+         */
+        public Builder match(String... paths) {
+            match = List.of(paths);
+            return this;
+        }
+
+        /**
+         * Paths to leave alone.
+         *
+         * @param paths such as {@code /health} or {@code /assets/*}
+         * @return this builder
+         */
+        public Builder except(String... paths) {
+            except = List.of(paths);
+            return this;
+        }
+
+        /**
+         * Holds new visitors when the waiting room can't be reached. Without it they are let through.
+         *
+         * @return this builder
+         */
+        public Builder holdWhenDown() {
+            holdWhenDown = true;
+            return this;
+        }
+
+        /**
+         * Your public address. Needed when a proxy in front of your server changes the Host header.
+         *
+         * @param origin such as {@code https://shop.example.com}
+         * @return this builder
+         */
+        public Builder origin(String origin) {
+            this.origin = origin;
+            return this;
+        }
+
+        /**
+         * Another address for the waiting room, for trying things out.
+         *
+         * @param queue the address, without a path
+         * @return this builder
+         */
+        public Builder queue(String queue) {
+            this.queue = Objects.requireNonNull(queue);
+            return this;
+        }
+
+        /**
+         * Makes the guard.
+         *
+         * @return the guard, to keep for as long as your server runs
+         * @throws IllegalArgumentException if the room or its secret is missing or wrong
+         */
+        public InlineGuard build() {
+            return new InlineGuard(this);
+        }
+    }
+}
