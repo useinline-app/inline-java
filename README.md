@@ -5,14 +5,14 @@ Keeps an [Inline](https://useinline.app) waiting room in front of your pages and
 Works with Spring Boot, Tomcat, Jetty and other Java servers, on Java 11 and newer. No dependencies.
 
 ```kotlin
-implementation("app.useinline:inline-guard:0.1.0")
+implementation("app.useinline:inline-guard:0.2.0")
 ```
 
 ```xml
 <dependency>
   <groupId>app.useinline</groupId>
   <artifactId>inline-guard</artifactId>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
 </dependency>
 ```
 
@@ -64,6 +64,10 @@ Optional<InlineGuard.Answer> answer = guard.check(rawPath, rawQuery, name -> req
 ```
 
 Give it the path and query as the visitor sent them, not decoded.
+
+## How fast your site answers
+
+With advanced usage, people are also let in at a pace that follows how fast your pages are for real visitors. The filters tell your waiting room by themselves, every few seconds. Without servlets, call `guard.answered(method, rawPath, name -> request.header(name), status, millis)` after each answer. It counts protected pages only, and sends nothing about your visitors.
 
 ## Options
 

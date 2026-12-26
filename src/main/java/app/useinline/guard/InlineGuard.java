@@ -2,6 +2,7 @@ package app.useinline.guard;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URLDecoder;
@@ -21,6 +22,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
@@ -51,6 +53,8 @@ public final class InlineGuard {
     private static final long STALE = Duration.ofSeconds(15).toNanos();
     /** Milliseconds to wait for it. */
     private static final int PATIENCE = 1500;
+    /** Milliseconds timings are added up before the room hears them. */
+    private static final long TELL_AFTER = 5000;
 
     private final String room;
     private final SecretKeySpec secret;
@@ -62,6 +66,10 @@ public final class InlineGuard {
     private final String cookie;
     private final ReentrantLock asking = new ReentrantLock();
     private volatile Known known;
+    private final ReentrantLock counting = new ReentrantLock();
+    private Map<Long, Integer> times;
+    private int failed;
+    private volatile long quietUntil = System.nanoTime();
 
     private InlineGuard(Builder b) {
         if (b.room == null || !b.room.matches("[a-z0-9]{12}")) throw new IllegalArgumentException("Inline: room is missing or wrong");
@@ -145,6 +153,89 @@ public final class InlineGuard {
             return Optional.of(new Answer(429, headers("Content-Type", "application/json"), body));
         }
         return Optional.of(new Answer(303, headers("Location", line), ""));
+    }
+
+    /**
+     * Counts how your site answered a request that {@link #check check} let through. Your waiting room hears it every few
+     * seconds, so people are let in at a pace your site can take. That comes with advanced usage. {@link InlineFilter} does this for you.
+     *
+     * @param method the request's method, such as {@code GET}
+     * @param path the path as the visitor sent it, not decoded
+     * @param header looks up a request header by its name, and gives null when it isn't there
+     * @param status the status of the answer, and 500 when there was none
+     * @param millis how long it took, in milliseconds
+     */
+    public void answered(String method, String path, UnaryOperator<String> header, int status, long millis) {
+        // Redirects and missing pages are quick and say little, and a refusal is about the visitor.
+        if (System.nanoTime() - quietUntil < 0 || !(status >= 500 || (status >= 200 && status < 300) || status == 304)) return;
+        // Only protected pages count. What a page asks for later differs too much, and our own check is counted already.
+        String mode = header.apply("Sec-Fetch-Mode");
+        String accept = header.apply("Accept");
+        String agent = header.apply("User-Agent");
+        if (!"GET".equals(method) || (mode != null && !mode.equals("navigate")) || accept == null || !accept.toLowerCase(Locale.ROOT).contains("text/html")
+            || (agent != null && agent.startsWith("Inline-Check/")) || path == null || !protects(path)) return;
+        boolean starts;
+        counting.lock();
+        try {
+            starts = times == null;
+            if (starts) {
+                times = new TreeMap<>();
+                failed = 0;
+            }
+            // Steps on a scale where each is 10% longer than the one before.
+            if (status >= 500) failed++;
+            else times.merge(Math.round(Math.log(Math.min(60_000, Math.max(1, millis))) / Math.log(1.1)), 1, Integer::sum);
+        } finally {
+            counting.unlock();
+        }
+        if (starts) {
+            Thread teller = new Thread(this::tell, "inline-timings");
+            teller.setDaemon(true);
+            teller.start();
+        }
+    }
+
+    private void tell() {
+        try {
+            Thread.sleep(TELL_AFTER);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        StringBuilder all = new StringBuilder();
+        int bad;
+        counting.lock();
+        try {
+            times.forEach((step, n) -> all.append(all.length() == 0 ? "" : ",").append('"').append(step).append("\":").append(n));
+            bad = failed;
+            times = null;
+        } finally {
+            counting.unlock();
+        }
+        double quiet = 60; // without an answer it is quiet for a minute
+        try {
+            String json = "{\"s\":\"timings\",\"i\":\"" + room + "\",\"at\":" + System.currentTimeMillis() / 1000 + ",\"times\":{" + all + "},\"failed\":" + bad + "}";
+            Base64.Encoder base64 = Base64.getUrlEncoder().withoutPadding();
+            String said = base64.encodeToString(json.getBytes(StandardCharsets.UTF_8));
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(secret);
+            String signed = said + "." + base64.encodeToString(mac.doFinal(said.getBytes(StandardCharsets.UTF_8)));
+            HttpURLConnection connection = (HttpURLConnection) URI.create(queue + "/r/" + room + "/timings").toURL().openConnection();
+            connection.setConnectTimeout(PATIENCE);
+            connection.setReadTimeout(PATIENCE);
+            connection.setRequestMethod("POST");
+            connection.setDoOutput(true);
+            connection.setRequestProperty("User-Agent", "inline-guard-java");
+            connection.setRequestProperty("Content-Type", "text/plain");
+            try (OutputStream out = connection.getOutputStream()) {
+                out.write(signed.getBytes(StandardCharsets.UTF_8));
+            }
+            try (InputStream in = connection.getInputStream()) {
+                quiet = number(Json.object(new String(in.readAllBytes(), StandardCharsets.UTF_8)), "quiet");
+            }
+        } catch (IOException | GeneralSecurityException | RuntimeException e) { // it is only a hint for the pace
+            LOG.log(System.Logger.Level.DEBUG, "Inline: can't tell the waiting room " + room + " how fast the site is: " + e);
+        }
+        quietUntil = System.nanoTime() + (long) (quiet * 1e9);
     }
 
     private static Map<String, String> headers(String name, String value) {

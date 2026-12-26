@@ -44,6 +44,16 @@ public class InlineFilter implements Filter {
                 response.getOutputStream().print(answer.get().body());
                 return;
             }
+            long from = System.nanoTime();
+            int status = 500;
+            try {
+                chain.doFilter(anyRequest, anyResponse);
+                status = ((HttpServletResponse) anyResponse).getStatus();
+            } finally {
+                // An answer that comes later, from another thread, can't be timed here.
+                if (!request.isAsyncStarted()) guard.answered(request.getMethod(), request.getRequestURI(), request::getHeader, status, (System.nanoTime() - from) / 1_000_000);
+            }
+            return;
         }
         chain.doFilter(anyRequest, anyResponse);
     }
