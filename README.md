@@ -84,4 +84,4 @@ More in the [guide](https://useinline.app/docs/snippets).
 
 ## Help
 
-The tests that run it against a real waiting room are in our own repository. Tell us about problems at contact@useinline.app.
+The tests that run it against a real waiting room are in our own repository. Tell us about problems at support@useinline.app.
