@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
@@ -13,8 +14,10 @@ import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -23,6 +26,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
@@ -51,6 +55,11 @@ public final class InlineGuard {
     /** How long the room's state is reused, and how long others may still use it while one request asks again. */
     private static final long FRESH = Duration.ofSeconds(5).toNanos();
     private static final long STALE = Duration.ofSeconds(15).toNanos();
+    /** With a Shield, how long the room's state is reused for people who were let in. */
+    private static final long CALM = Duration.ofMinutes(1).toNanos();
+    /** With a Shield: how many times the pages of one visitor a network can open, and how much data a page can ask for. */
+    private static final int NETWORK = 10;
+    private static final int DATA = 20;
     /** Milliseconds to wait for it. */
     private static final int PATIENCE = 1500;
     /** Milliseconds timings are added up before the room hears them. */
@@ -64,6 +73,12 @@ public final class InlineGuard {
     private final String origin;
     private final String queue;
     private final String cookie;
+    private final boolean shield;
+    private final String addressHeader;
+    private final Map<String, Bot> bots = new ConcurrentHashMap<>();
+    private Map<String, Integer> seen = new HashMap<>();
+    private long minute;
+    private int stopped;
     private final ReentrantLock asking = new ReentrantLock();
     private volatile Known known;
     private final ReentrantLock counting = new ReentrantLock();
@@ -82,6 +97,8 @@ public final class InlineGuard {
         origin = b.origin == null ? null : withoutSlash(b.origin);
         queue = withoutSlash(b.queue);
         cookie = "inl_" + room;
+        shield = b.shield;
+        addressHeader = b.addressHeader;
     }
 
     /**
@@ -115,12 +132,27 @@ public final class InlineGuard {
      * @return the answer to send, or empty to show the page
      */
     public Optional<Answer> check(String path, String query, UnaryOperator<String> header) {
+        return check("GET", path, query, header, null);
+    }
+
+    /**
+     * The same for a Shield, which also has to know what kind of request it is and whose.
+     *
+     * @param method the request's method, such as {@code GET}
+     * @param path the path as the visitor sent it, not decoded, such as {@code /shoes}
+     * @param query what comes after the question mark, or null
+     * @param header looks up a request header by its name, and gives null when it isn't there
+     * @param remote the IP address that the request came from, or null
+     * @return the answer to send, or nothing when the visitor may go on
+     */
+    public Optional<Answer> check(String method, String path, String query, UnaryOperator<String> header, String remote) {
         if (path == null || path.isEmpty()) path = "/";
         if (!protects(path)) return Optional.empty();
         double now = System.currentTimeMillis() / 1000.0;
         // An app sends its pass in a header, or 'none' when it doesn't have one yet.
         String app = header.apply("X-Inline-Pass");
-        boolean held = read(app, now) != null || read(cookie(header.apply("Cookie")), now) != null;
+        String held = read(app, now) != null ? app : cookie(header.apply("Cookie"));
+        if (read(held, now) == null) held = null;
 
         String handed = null;
         List<String> kept = new ArrayList<>();
@@ -135,16 +167,26 @@ public final class InlineGuard {
             String token = decodeField(handed);
             Map<String, Object> pass = read(token, now);
             boolean fresh = pass != null && number(pass, "h") > now;
-            if (fresh || held) {
+            // Link previews and other programs may not keep a cookie, and would go round and round. Every browser sends this header.
+            if (shield && fresh && held == null && header.apply("Sec-Fetch-Mode") == null) {
+                held = token;
+            } else if (fresh || held != null) {
                 Map<String, String> headers = headers("Location", address);
                 if (fresh) headers.put("Set-Cookie", cookie + "=" + token + "; Path=/; Max-Age=" + (long) (number(pass, "exp") - now) + "; HttpOnly; Secure; SameSite=Lax");
                 return Optional.of(new Answer(303, headers, ""));
             }
         }
-        if (held || !mustWait()) return Optional.empty();
+        if (shield) {
+            String kind = kind(method, path, header);
+            if (kind.equals("sent") || kind.equals("file") || !mustWait(held != null ? CALM : FRESH) || isKnownBot(header, remote)) return Optional.empty();
+            if (held != null || kind.equals("data")) return isTooMany(kind, held, header) ? Optional.of(slowDown(kind.equals("page"))) : Optional.empty();
+        } else if (held != null || !mustWait(FRESH)) {
+            return Optional.empty();
+        }
 
         String site = origin != null ? origin : "https://" + Objects.requireNonNullElse(header.apply("Host"), "");
-        String line = queue + "/r/" + room + "?return=" + URLEncoder.encode(site + address, StandardCharsets.UTF_8).replace("+", "%20");
+        // Everyone comes by a Shield, so who doesn't have to wait goes straight back and sees no waiting room.
+        String line = queue + "/r/" + room + (shield ? "/go" : "") + "?return=" + URLEncoder.encode(site + address, StandardCharsets.UTF_8).replace("+", "%20");
         String mode = header.apply("Sec-Fetch-Mode");
         // A script or an app can't show the waiting room, so it is told where it is.
         if (app != null || (mode != null && !mode.isEmpty() && !mode.equals("navigate")) || wantsData(header.apply("Accept"))) {
@@ -157,7 +199,7 @@ public final class InlineGuard {
 
     /**
      * Counts how your site answered a request that {@link #check check} let through. Your waiting room hears it every few
-     * seconds, so people are let in at a pace your site can take. That comes with advanced usage. {@link InlineFilter} does this for you.
+     * seconds, so people are let in at a pace your site can take. That comes with Inline Plus. {@link InlineFilter} does this for you.
      *
      * @param method the request's method, such as {@code GET}
      * @param path the path as the visitor sent it, not decoded
@@ -203,17 +245,20 @@ public final class InlineGuard {
         }
         StringBuilder all = new StringBuilder();
         int bad;
+        int refused;
         counting.lock();
         try {
             times.forEach((step, n) -> all.append(all.length() == 0 ? "" : ",").append('"').append(step).append("\":").append(n));
             bad = failed;
             times = null;
+            refused = stopped;
+            stopped = 0;
         } finally {
             counting.unlock();
         }
         double quiet = 60; // without an answer it is quiet for a minute
         try {
-            String json = "{\"s\":\"timings\",\"i\":\"" + room + "\",\"at\":" + System.currentTimeMillis() / 1000 + ",\"times\":{" + all + "},\"failed\":" + bad + "}";
+            String json = "{\"s\":\"timings\",\"i\":\"" + room + "\",\"at\":" + System.currentTimeMillis() / 1000 + ",\"times\":{" + all + "},\"failed\":" + bad + (refused == 0 ? "" : ",\"stopped\":" + refused) + "}";
             Base64.Encoder base64 = Base64.getUrlEncoder().withoutPadding();
             String said = base64.encodeToString(json.getBytes(StandardCharsets.UTF_8));
             Mac mac = Mac.getInstance("HmacSHA256");
@@ -256,7 +301,9 @@ public final class InlineGuard {
             Base64.Decoder base64 = Base64.getUrlDecoder();
             if (!MessageDigest.isEqual(mac.doFinal(parts[0].getBytes(StandardCharsets.UTF_8)), base64.decode(parts[1]))) return null;
             Map<String, Object> pass = Json.object(new String(base64.decode(parts[0]), StandardCharsets.UTF_8));
-            return "admitted".equals(pass.get("s")) && room.equals(pass.get("i")) && number(pass, "exp") > now ? pass : null;
+            // While a Shield is off, it hands out short passes of another kind.
+            boolean good = "admitted".equals(pass.get("s")) || (shield && "off".equals(pass.get("s")) && number(pass, "o") > now);
+            return good && room.equals(pass.get("i")) && number(pass, "exp") > now ? pass : null;
         } catch (IllegalArgumentException e) {
             return null;
         } catch (GeneralSecurityException e) {
@@ -270,9 +317,9 @@ public final class InlineGuard {
     }
 
     /** Whether the room makes people wait now. Turned off or unreachable, it doesn't have to. */
-    private boolean mustWait() {
+    private boolean mustWait(long fresh) {
         Known last = known;
-        if (last != null && last.age() < FRESH) return last.wait;
+        if (last != null && last.age() < fresh) return last.wait;
         // One request asks. In a rush the others go on with the last answer, unless it is too old.
         if (last != null && last.age() < STALE) {
             if (!asking.tryLock()) return last.wait;
@@ -282,15 +329,14 @@ public final class InlineGuard {
         try {
             last = known;
             if (last != null && last.age() < FRESH) return last.wait;
-            boolean wait = ask();
-            known = new Known(wait);
-            return wait;
+            known = ask(last);
+            return known.wait;
         } finally {
             asking.unlock();
         }
     }
 
-    private boolean ask() {
+    private Known ask(Known last) {
         try {
             HttpURLConnection connection = (HttpURLConnection) URI.create(queue + "/r/" + room + "/status").toURL().openConnection();
             connection.setConnectTimeout(PATIENCE);
@@ -298,13 +344,119 @@ public final class InlineGuard {
             connection.setUseCaches(false);
             connection.setRequestProperty("User-Agent", "inline-guard-java");
             try (InputStream in = connection.getInputStream()) {
-                Object status = Json.object(new String(in.readAllBytes(), StandardCharsets.UTF_8)).get("status");
+                Map<String, Object> said = Json.object(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+                Object status = said.get("status");
                 if (!(status instanceof String)) throw new IOException("no status in the answer");
-                return !status.equals("draft") && !status.equals("ended");
+                return new Known(!status.equals("draft") && !status.equals("ended"), (int) number(said, "pagesPerMin"));
             }
         } catch (IOException | RuntimeException e) { // whatever goes wrong here must not take the site down
             LOG.log(System.Logger.Level.ERROR, "Inline: can't reach the waiting room " + room + ": " + e);
-            return holdWhenDown;
+            return new Known(holdWhenDown, last == null ? 0 : last.pages);
+        }
+    }
+
+    /* ---------- Shield ---------- */
+
+    private static final Pattern FILE = Pattern.compile("(?i).*\\.(avif|bmp|gif|ico|jpe?g|png|svg|webp|css|m?js|eot|otf|ttf|woff2?)", Pattern.DOTALL);
+    private static final Pattern PAGE = Pattern.compile("(?i)html|\\*/\\*");
+    private static final Pattern ENGINE = Pattern.compile("(?i)Google|bingbot|BingPreview|msnbot|adidxbot|Applebot|DuckDuckBot|Yandex|OAI-SearchBot|ChatGPT-User|Claude-(SearchBot|User)|PerplexityBot|Perplexity-User|DuckAssistBot|Pinterest|UptimeRobot");
+    private static final Pattern INSIDE = Pattern.compile("(?i)(10\\.|127\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.|100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.|::1$|0:0:0:0:0:0:0:1$|f[cd]).*");
+
+    /** What a request is for. Messages from other services and what pages load never wait at a Shield. */
+    private static String kind(String method, String path, UnaryOperator<String> header) {
+        if (!("GET".equals(method) || "HEAD".equals(method)) || header.apply("Upgrade") != null) return "sent";
+        if (FILE.matcher(path).matches()) return "file";
+        String mode = header.apply("Sec-Fetch-Mode");
+        if (mode != null) return mode.equals("navigate") ? "page" : "data";
+        String accept = header.apply("Accept");
+        return accept == null || PAGE.matcher(accept).find() ? "page" : "data";
+    }
+
+    /** Anyone can say that they are Google, so Inline looks up whose address it is. */
+    private boolean isKnownBot(UnaryOperator<String> header, String remote) {
+        String agent = header.apply("User-Agent");
+        if (agent == null || !ENGINE.matcher(agent).find()) return false;
+        String address = remote;
+        if (addressHeader != null) {
+            address = header.apply(addressHeader);
+        } else if (remote == null || INSIDE.matcher(remote).matches()) {
+            // A proxy next to this server adds the address at the end, and visitors can only write what is before it.
+            String all = header.apply("X-Forwarded-For");
+            address = all == null ? null : all.substring(all.lastIndexOf(',') + 1).trim();
+        }
+        if (address == null || address.isEmpty()) return false;
+        Bot before = bots.get(address);
+        if (before != null && System.nanoTime() - before.until < 0) return before.is;
+        if (bots.size() > 5000) bots.clear();
+        boolean is = false;
+        long seconds = 60;
+        try {
+            HttpURLConnection connection = (HttpURLConnection) URI.create(queue + "/r/" + room + "/bot?address=" + URLEncoder.encode(address, StandardCharsets.UTF_8)).toURL().openConnection();
+            connection.setConnectTimeout(PATIENCE);
+            connection.setReadTimeout(PATIENCE);
+            connection.setRequestProperty("User-Agent", "inline-guard-java");
+            try (InputStream in = connection.getInputStream()) {
+                is = Boolean.TRUE.equals(Json.object(new String(in.readAllBytes(), StandardCharsets.UTF_8)).get("bot"));
+                seconds = 3600;
+            }
+        } catch (IOException | RuntimeException e) { // they are treated like everyone else until we can tell
+            LOG.log(System.Logger.Level.DEBUG, "Inline: can't check a bot: " + e);
+        }
+        bots.put(address, new Bot(is, System.nanoTime() + seconds * 1_000_000_000L));
+        return is;
+    }
+
+    /** Counts in this server. Someone without a pass counts for their network. */
+    private boolean isTooMany(String kind, String held, UnaryOperator<String> header) {
+        int pages = known.pages;
+        if (pages == 0) return false;
+        boolean isPage = kind.equals("page");
+        String address = addressHeader == null ? null : header.apply(addressHeader);
+        counting.lock();
+        try {
+            long at = System.currentTimeMillis() / 60_000;
+            if (minute != at || seen.size() > 100_000) {
+                minute = at;
+                seen = new HashMap<>();
+            }
+            // Of a pass only the signed part counts, because a signature can be written in several ways.
+            boolean over = held != null && seen.merge(kind + ":" + held.substring(0, held.indexOf('.')), 1, Integer::sum) > (isPage ? pages : pages * DATA);
+            // Without a pass, what says that it is data can be a scraper after a page.
+            if (address != null && !address.isEmpty() && (isPage || held == null)) over |= seen.merge("network:" + network(address), 1, Integer::sum) > pages * NETWORK;
+            if (over) stopped++;
+            return over;
+        } finally {
+            counting.unlock();
+        }
+    }
+
+    /** Many visitors can share a network: all of an IPv4 address, or the half of an IPv6 address that a provider gives out. */
+    private static String network(String address) {
+        if (!address.matches("[0-9a-fA-F:.]*:[0-9a-fA-F:.]*")) return address;
+        try {
+            // It is a number, so nothing is looked up. One that holds an IPv4 address becomes that.
+            byte[] bytes = InetAddress.getByName(address).getAddress();
+            return Base64.getEncoder().encodeToString(bytes.length == 16 ? Arrays.copyOf(bytes, 8) : bytes);
+        } catch (IOException e) {
+            return address;
+        }
+    }
+
+    private static Answer slowDown(boolean isPage) {
+        Map<String, String> headers = headers("Retry-After", "60");
+        headers.put("Content-Type", isPage ? "text/html; charset=utf-8" : "application/json");
+        return new Answer(429, headers, isPage ? SLOW_DOWN : "{\"error\":{\"code\":\"too_many\",\"message\":\"Too many requests. Try again in a minute\"}}");
+    }
+
+    private static final String SLOW_DOWN = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>You opened a lot of pages</title><style>:root{color-scheme:light dark}body{font:17px/1.5 system-ui,sans-serif;display:grid;place-content:center;min-height:90vh;margin:0;padding:24px;text-align:center}</style><h1>You opened a lot of pages</h1><p>Wait a minute, and then load this page again.</p></html>";
+
+    private static final class Bot {
+        final boolean is;
+        final long until;
+
+        Bot(boolean is, long until) {
+            this.is = is;
+            this.until = until;
         }
     }
 
@@ -408,10 +560,13 @@ public final class InlineGuard {
 
     private static final class Known {
         final boolean wait;
+        /** of a Shield: how many pages a visitor can open in a minute */
+        final int pages;
         private final long at = System.nanoTime();
 
-        Known(boolean wait) {
+        Known(boolean wait, int pages) {
             this.wait = wait;
+            this.pages = pages;
         }
 
         long age() {
@@ -434,7 +589,7 @@ public final class InlineGuard {
         /**
          * The status code.
          *
-         * @return 303 for a browser that has to go somewhere, 429 for a script or an app that has to wait
+         * @return 303 for a browser that has to go somewhere, 429 for a script or an app that has to wait, and for anyone who opened too many pages of a Shield
          */
         public int status() {
             return status;
@@ -452,7 +607,7 @@ public final class InlineGuard {
         /**
          * What to send as text.
          *
-         * @return JSON with status 429, otherwise nothing
+         * @return JSON or a page with status 429, otherwise nothing
          */
         public String body() {
             return body;
@@ -467,6 +622,8 @@ public final class InlineGuard {
         private List<String> except = List.of();
         private boolean holdWhenDown;
         private String origin;
+        private boolean shield;
+        private String addressHeader;
         private String queue = "https://queue.useinline.app";
 
         private Builder(String room) {
@@ -524,6 +681,28 @@ public final class InlineGuard {
          */
         public Builder origin(String origin) {
             this.origin = origin;
+            return this;
+        }
+
+        /**
+         * For a Shield, which covers a whole site. Only pages wait, known bots are let through, and each visitor can
+         * open as many pages a minute as you chose in the dashboard.
+         *
+         * @return this builder
+         */
+        public Builder shield() {
+            shield = true;
+            return this;
+        }
+
+        /**
+         * The header in which your proxy or CDN puts the visitor's IP address. With it, a Shield also limits each network.
+         *
+         * @param name such as {@code CF-Connecting-IP}
+         * @return this builder
+         */
+        public Builder addressHeader(String name) {
+            addressHeader = name;
             return this;
         }
 

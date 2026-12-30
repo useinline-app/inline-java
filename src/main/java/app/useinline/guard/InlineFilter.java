@@ -34,8 +34,8 @@ public class InlineFilter implements Filter {
         if (anyRequest instanceof HttpServletRequest && anyRequest.getDispatcherType() == DispatcherType.REQUEST) {
             HttpServletRequest request = (HttpServletRequest) anyRequest;
             // Over HTTP/2 a browser may send its cookies in several headers.
-            Optional<InlineGuard.Answer> answer = guard.check(request.getRequestURI(), request.getQueryString(), name ->
-                name.equals("Cookie") && request.getHeader(name) != null ? String.join("; ", Collections.list(request.getHeaders(name))) : request.getHeader(name));
+            Optional<InlineGuard.Answer> answer = guard.check(request.getMethod(), request.getRequestURI(), request.getQueryString(), name ->
+                name.equals("Cookie") && request.getHeader(name) != null ? String.join("; ", Collections.list(request.getHeaders(name))) : request.getHeader(name), request.getRemoteAddr());
             if (answer.isPresent()) {
                 HttpServletResponse response = (HttpServletResponse) anyResponse;
                 response.setStatus(answer.get().status());
