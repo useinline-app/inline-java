@@ -9,6 +9,7 @@ import jakarta.servlet.ServletResponse;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Optional;
 
@@ -41,7 +42,8 @@ public class InlineFilter implements Filter {
                 response.setStatus(answer.get().status());
                 answer.get().headers().forEach(response::addHeader);
                 // It is all ASCII.
-                response.getOutputStream().print(answer.get().body());
+                // Not print(), which fails on letters outside Latin.
+                response.getOutputStream().write(answer.get().body().getBytes(StandardCharsets.UTF_8));
                 return;
             }
             long from = System.nanoTime();

@@ -5,14 +5,14 @@ Keeps an [Inline](https://useinline.app) waiting room in front of your pages and
 Works with Spring Boot, Tomcat, Jetty and other Java servers, on Java 11 and newer. No dependencies.
 
 ```kotlin
-implementation("app.useinline:inline-guard:0.3.0")
+implementation("app.useinline:inline-guard:0.3.1")
 ```
 
 ```xml
 <dependency>
   <groupId>app.useinline</groupId>
   <artifactId>inline-guard</artifactId>
-  <version>0.3.0</version>
+  <version>0.3.1</version>
 </dependency>
 ```
 

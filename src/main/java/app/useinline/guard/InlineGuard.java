@@ -57,6 +57,8 @@ public final class InlineGuard {
     private static final long STALE = Duration.ofSeconds(15).toNanos();
     /** With a Shield, how long the room's state is reused for people who were let in. */
     private static final long CALM = Duration.ofMinutes(1).toNanos();
+    /** and the page for who opens too many */
+    private static final long KEEP = Duration.ofMinutes(5).toNanos();
     /** With a Shield: how many times the pages of one visitor a network can open, and how much data a page can ask for. */
     private static final int NETWORK = 10;
     private static final int DATA = 20;
@@ -81,6 +83,7 @@ public final class InlineGuard {
     private int stopped;
     private final ReentrantLock asking = new ReentrantLock();
     private volatile Known known;
+    private volatile LimitPage limitPage;
     private final ReentrantLock counting = new ReentrantLock();
     private Map<Long, Integer> times;
     private int failed;
@@ -442,13 +445,47 @@ public final class InlineGuard {
         }
     }
 
-    private static Answer slowDown(boolean isPage) {
+    /**
+     * What someone who opened too many pages sees. It has the look and the texts of the Shield, and a plain one takes its
+     * place when Inline can't be reached.
+     */
+    private Answer slowDown(boolean isPage) {
         Map<String, String> headers = headers("Retry-After", "60");
         headers.put("Content-Type", isPage ? "text/html; charset=utf-8" : "application/json");
-        return new Answer(429, headers, isPage ? SLOW_DOWN : "{\"error\":{\"code\":\"too_many\",\"message\":\"Too many requests. Try again in a minute\"}}");
+        if (!isPage) return new Answer(429, headers, "{\"error\":{\"code\":\"too_many\",\"message\":\"Too many requests. Try again in a minute\"}}");
+        LimitPage page = limitPage;
+        if (page == null || System.nanoTime() - page.until > 0) {
+            String html = page == null ? SLOW_DOWN : page.html;
+            // Others get the one from before meanwhile.
+            limitPage = new LimitPage(html, System.nanoTime() + CALM);
+            try {
+                HttpURLConnection connection = (HttpURLConnection) URI.create(queue + "/r/" + room + "/limit").toURL().openConnection();
+                connection.setConnectTimeout(PATIENCE);
+                connection.setReadTimeout(PATIENCE);
+                connection.setRequestProperty("User-Agent", "inline-guard-java");
+                try (InputStream in = connection.getInputStream()) {
+                    html = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                    limitPage = new LimitPage(html, System.nanoTime() + KEEP);
+                }
+            } catch (IOException | RuntimeException e) {
+                LOG.log(System.Logger.Level.ERROR, "Inline: can't get the page of the Shield " + room + ": " + e);
+            }
+            return new Answer(429, headers, html);
+        }
+        return new Answer(429, headers, page.html);
     }
 
     private static final String SLOW_DOWN = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>You opened a lot of pages</title><style>:root{color-scheme:light dark}body{font:17px/1.5 system-ui,sans-serif;display:grid;place-content:center;min-height:90vh;margin:0;padding:24px;text-align:center}</style><h1>You opened a lot of pages</h1><p>Wait a minute, and then load this page again.</p></html>";
+
+    private static final class LimitPage {
+        final String html;
+        final long until;
+
+        LimitPage(String html, long until) {
+            this.html = html;
+            this.until = until;
+        }
+    }
 
     private static final class Bot {
         final boolean is;

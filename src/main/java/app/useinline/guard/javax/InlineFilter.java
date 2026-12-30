@@ -2,6 +2,7 @@ package app.useinline.guard.javax;
 
 import app.useinline.guard.InlineGuard;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Optional;
 import javax.servlet.DispatcherType;
@@ -41,7 +42,8 @@ public class InlineFilter implements Filter {
                 response.setStatus(answer.get().status());
                 answer.get().headers().forEach(response::addHeader);
                 // It is all ASCII.
-                response.getOutputStream().print(answer.get().body());
+                // Not print(), which fails on letters outside Latin.
+                response.getOutputStream().write(answer.get().body().getBytes(StandardCharsets.UTF_8));
                 return;
             }
             long from = System.nanoTime();
